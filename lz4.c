@@ -53,17 +53,35 @@
 #define LZ4_BD_MAXSIZE          4
 #define LZ4_BD_MAXSIZE_MASK     0x07
 
-#define LZ4_BLK_MAXSIZE_NA      0
-#define LZ4_BLK_MAXSIZE_64_KB   64 * 1024
-#define LZ4_BLK_MAXSIZE_256_KB  256 * 1024 
-#define LZ4_BLK_MAXSIZE_1_MB    1024 * 1024
-#define LZ4_BLK_MAXSIZE_4_MB    4 * 1024 * 1024 
+#define LZ4_BLK_MAXSIZE_64_KB   (64 * 1024)
+#define LZ4_BLK_MAXSIZE_256_KB  (256 * 1024)
+#define LZ4_BLK_MAXSIZE_1_MB    (1024 * 1024)
+#define LZ4_BLK_MAXSIZE_4_MB    (4 * 1024 * 1024)
 
 #define LZ4_HEADER_CHKSUM_LEN   1
 
+#define LZ4_DATA_BLK_SIZE_LEN   4
 #define LZ4_DATA_BLK_SIZE_MASK  0x7FFFFFFF
 #define LZ4_DATA_BLK_COMP_MASK  ~LZ4_DATA_BLK_SIZE_MASK
 
+#define LZ4_DATA_TKN_LEN        1
+#define LZ4_DATA_TKN_LIT        4
+#define LZ4_DATA_TKN_MATCH_MASK 0x0F
+#define LZ4_DATA_TKN_MINMATCH   4
+
+/**
+ * * LZ4_OK ~ Operation successful
+ * * LZ4_END ~ End Mark matched
+ * * LZ4_ERR_DATA_EXCEEDED_BLK_MAXSIZE ~ Block size exceeds block max size
+ * * LZ4_ERR_FRAME_INVALID_BLK_MAXSIZE ~ LZ4 block max size is invalid
+ * * LZ4_ERR_FRAME_INVALID_MAGIC ~ LZ4 magic number does not match
+ * * LZ4_ERR_FRAME_INVALID_RESERVED ~ Reserved bits are not '0'
+ * * LZ4_ERR_FRAME_REQUIRED_CONTENT_SIZE ~ Content Size bit is not '1'
+ * * LZ4_ERR_FRAME_UNSUPPORTED_FEATURE - Unsupported feature flag is '1'
+ * * LZ4_ERR_FRAME_UNSUPPORTED_VERSION ~ Version bits are not '01'
+ * * LZ4_ERR_INVALID_ARG ~ A provided argument was an invalid pointer
+ * * LZ4_ERR_INVALID_SRC_BUF ~ Not enough bytes within input interval
+ */
 typedef enum {
     LZ4_OK = 0,
     LZ4_END,
@@ -81,6 +99,7 @@ typedef enum {
     LZ4_ERR_FRAME_INVALID_BLK_MAXSIZE,
     LZ4_ERR_FRAME_REQUIRED_CONTENT_SIZE,
     LZ4_ERR_DATA_EXCEEDED_BLK_MAXSIZE,
+    LZ4_ERR_DATA_MISSING_END_MARK,
 } lz4_error_code;
 
 typedef struct {
@@ -107,13 +126,13 @@ typedef struct {
  *
  * For example, the hex sequence '01 02 03 04' becomes the integer '0x04030201'.
  *
- * In case of success, 'in_ptr' is advanced by 4 bytes, otherwise the pointer
- * is left untouched.
+ * Context:
+ * This function advances 'in_ptr' by 4 bytes on success and leaves it
+ * unchanged on failure.
  *
  * Return:
- * * LZ4_OK                     - Decode successful
- * * LZ4_ERR_INVALID_ARG        - A provided argument was an invalid pointer
- * * LZ4_ERR_INVALID_SRC_BUF    - Not enough bytes within interval
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
  */
 static lz4_error_code read_u32_le(
     const uint8_t **in_ptr,
@@ -143,13 +162,13 @@ static lz4_error_code read_u32_le(
  * For example, the hex sequence '01 02 03 04 05 06 07 08' becomes the integer
  * '0x0807060504030201'.
  *
- * In case of success, 'in_ptr' is advanced by 8 bytes, otherwise the pointer
- * is left untouched.
+ * Context:
+ * This function advances 'in_ptr' by 8 bytes on success and leaves it
+ * unchanged on failure.
  *
  * Return:
- * * LZ4_OK                     - Decode successful
- * * LZ4_ERR_INVALID_ARG        - A provided argument was an invalid pointer
- * * LZ4_ERR_INVALID_SRC_BUF    - Not enough bytes within interval
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
  */
 static lz4_error_code read_u64_le(
     const uint8_t **in_ptr,
@@ -174,25 +193,60 @@ static lz4_error_code read_u64_le(
 }
 
 /**
- * lz4_head_check_magic() - Check LZ4 magic number.
+ * copy_literal() ~ Copy input into output as-is.
  *
- * This function checks that, starting from 'in_ptr', the next 4 bytes within
- * 'in_end' boundary contain the little-endian encoded LZ4 magic number.
+ * After validating that both 'in_ptr' and 'out_ptr' pointed memory has enough
+ * room to contain 'block_size', this function copies 'block_size' bytes from
+ * input into output.
  *
- * LZ4 magic number value is '0x184D2204', and is defined as 'LZ4_MAGIC'.
- *
- * This function expects valid pointers, 'LZ4_ERR_INVALID_ARG' and
- * 'LZ4_ERR_INVALID_SRC_BUF' are forwarded from 'read_u32_le'.
- *
- * In case of success, 'in_ptr' is advanced by magic number length (4 bytes),
- * otherwise the pointer is left untouched.
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' by 'block_size' bytes on success and
+ *   leaves it unchanged on failure.
+ * * This function advances 'out_ptr' by 'block_size' bytes on success and
+ *   leaves it unchanged on failure.
  *
  * Return:
- * * LZ4_OK                         - Magic number matches
- * * LZ4_ERR_FRAME_INVALID_MAGIC    - Magic number does not match
- * * LZ4_ERR_INVALID_ARG            - A provided argument was an invalid
- *                                    pointer
- * * LZ4_ERR_INVALID_SRC_BUF        - Not enough bytes within interval
+ * 'LZ4_OK' on successful copy, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
+static lz4_error_code copy_literal(
+    const uint8_t **in_ptr,
+    const uint8_t *in_end,
+    uint8_t **out_ptr,
+    const uint8_t *out_end,
+    uint32_t block_size
+) {
+    if (!in_ptr || !*in_ptr || !in_end || !out_ptr || !*out_ptr || !out_end)
+        return LZ4_ERR_INVALID_ARG;
+
+    if (*in_ptr + block_size > in_end) return LZ4_ERR_INVALID_SRC_BUF;
+    if (*out_ptr + block_size > out_end) return LZ4_ERR_INVALID_DST_BUF;
+    
+    memcpy(*out_ptr, *in_ptr, block_size);
+
+    *in_ptr += block_size;
+    *out_ptr += block_size;
+    return LZ4_OK;
+}
+
+/**
+ * lz4_head_check_magic() - Check LZ4 magic number.
+ *
+ * Starting from 'in_ptr', this function reads the next 4 bytes within 'in_end'
+ * boundary and validates the presence of LZ4 magic number.
+ *
+ * LZ4 magic number value is '0x184D2204', defined as 'LZ4_MAGIC', but being it
+ * little-endian encoded the expected sequence is '04 22 4D 18'.
+ *
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' by 4 bytes on success and leaves it
+ * unchanged on failure.
+ *
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
  */
 static lz4_error_code lz4_head_check_magic(
     const uint8_t **in_ptr,
@@ -216,12 +270,10 @@ static lz4_error_code lz4_head_check_magic(
  * lz4_head_decode_flg() - Decode LZ4 Frame Descriptor's FLG.
  *
  * FLG stands for "flag", in fact the FLG byte contains several LZ4
- * configuration flags. This function reads the byte after 'in_ptr', within
- * 'in_end' boundary, and decodes the flags, expanding them in 'params'. Note
- * that this function expects valid pointers.
+ * configuration flags. 
  *
- * 'in_ptr' is advanced by 1 byte and 'params' values are updated only in case
- * of success, otherwise both are left untouched.
+ * Starting from 'in_ptr', this function reads the next byte within 'in_end'
+ * boundary and decodes the flags, writing 'params'.
  *
  * The following reference table describes flag bit offsets. The 'supported'
  * column specifies whether the current implementation supports a feature or
@@ -237,21 +289,24 @@ static lz4_error_code lz4_head_check_magic(
  *    1 | Reserved                  | -
  *    0 | Dictionary ID Flag        | ✗
  *
- * The only supported LZ4 version is 1.
- *
- * The current implementation expects Content Size Flag to be set and an error
- * is returned if bit 3 is not set.
- *
  * Reserved bits must be set to '0' by spec, an error status is returned
  * otherwise.
  *
+ * Current Implementation:
+ * * The only supported LZ4 version is '1'
+ * * Content Size Flag must be set, 'LZ4_ERR_FRAME_REQUIRED_CONTENT_SIZE' is
+ *   returned if bit 3 is not set
+ *
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' by 1 byte on success and leaves it
+ *   unchanged on failure.
+ * * This function updates 'params' flags on success and leaves it unchanged on
+ *   failure.
+ *
  * Return:
- * * LZ4_OK                                 - Decode successful
- * * LZ4_ERR_INVALID_SRC_BUF                - Not enough bytes within interval
- * * LZ4_ERR_FRAME_INVALID_RESERVED         - Reserved bits are not '0'
- * * LZ4_ERR_FRAME_UNSUPPORTED_VERSION      - Version bits are not '01'
- * * LZ4_ERR_FRAME_REQUIRED_CONTENT_SIZE    - Content Size bit is not '1'
- * * LZ4_ERR_FRAME_UNSUPPORTED_FEATURE      - Unsupported feature flag is '1'
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
  */
 static lz4_error_code lz4_head_decode_flg(
     const uint8_t **in_ptr,
@@ -296,52 +351,77 @@ static lz4_error_code lz4_head_decode_flg(
     return LZ4_OK;
 }
 
-/* Decodes block maxsize from block descriptor's encoded value to the
- * corresponding value in bytes. */
-
 /**
- * lz4_head_blk_maxsize()
+ * lz4_head_blk_maxsize() - Decode LZ4 Block Descriptor's Block maximum size.
+ *
+ * Block maximum size is encoded in Block Descriptor's bits 6-4, 
+ * eg. '0XXX 0000', therefore it encodes 8 possible values described in the
+ * table below:
+ *
+ *  encoded   description
+ * --------- -------------
+ *     7    |     4 MB
+ *     6    |     1 MB
+ *     5    |   256 KB
+ *     4    |    64 KB
+ *   3-0    |     n/a
+ *
+ * Context:
+ * * 'block_maxsize' is updated on success only.
+ * * Block maximum size is used by the decoder to allocate memory. The block size
+ *   actually refers to the uncompressed data size.
+ *
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
  */
-static uint32_t lz4_head_blk_maxsize(uint8_t bd) {
+static inline lz4_error_code lz4_head_blk_maxsize(uint8_t bd, uint32_t *block_maxsize) {
+    uint32_t size;
+
     switch ((bd >> LZ4_BD_MAXSIZE) & LZ4_BD_MAXSIZE_MASK) {
-        case 4: return LZ4_BLK_MAXSIZE_64_KB;
-        case 5: return LZ4_BLK_MAXSIZE_256_KB;
-        case 6: return LZ4_BLK_MAXSIZE_1_MB;
-        case 7: return LZ4_BLK_MAXSIZE_4_MB;
-        default: return LZ4_BLK_MAXSIZE_NA;
+        case 4: size = LZ4_BLK_MAXSIZE_64_KB; break;
+        case 5: size = LZ4_BLK_MAXSIZE_256_KB; break;
+        case 6: size = LZ4_BLK_MAXSIZE_1_MB; break;
+        case 7: size = LZ4_BLK_MAXSIZE_4_MB; break;
+        default:
+            return LZ4_ERR_FRAME_INVALID_BLK_MAXSIZE;
     }
+
+    *block_maxsize = size;
+    return LZ4_OK;
 }
 
-
-/* Decode LZ4 Frame Descriptor Block Descriptor (BD).
+/**
+ * lz4_head_decode_bd() - Decode LZ4 Frame Descriptor's BD.
  *
- * BD is structured as follows:
+ * BD stands for "block descriptor". It contains information about block
+ * maximum size allocation.
  *
- *  bit   description
- * ----- ----------------
- *    7 | Reserved
- *  6-4 | Block Max Size
- *  3-0 | Reserved
+ * Starting from 'in_ptr', this function reads the next byte within 'in_end'
+ * boundary and decodes block maximum size, writing 'params'.
  *
- * Reserved bits must be set to '0' by spec.
+ * The following reference table describes block descriptor's bit offsets:
  *
- * Block max size is encoded as follows:
+ *  bit         description         
+ * ----- ---------------------------
+ *    7 | Reserved                  
+ *  6-4 | Block MaxSize             
+ *  3-0 | Reserved                  
  *
- *  value  block max size
- * ------- --------------
- *    0-3 | n/a
- *      4 | 64 KB
- *      5 | 256 KB
- *      6 | 1 MB
- *      7 | 4 MB
+ * Reserved bits must be set to '0' by spec, an error status is returned
+ * otherwise.
  *
- * In case of success, LZ4_OK status is returned and `block_maxsize` in
- * provided `lz4_fd_params` is set to block max size value, in bytes.
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' by 1 byte on success and leaves it
+ *   unchanged on failure.
+ * * This function updates 'params' flags on success and leaves it unchanged on
+ *   failure.
  *
- * In case of failure, this function returns:
- * - LZ4_ERR_INVALID_SRC_BUF, when the provided block does not match FLG length;
- * - LZ4_ERR_FRAME_INVALID_RESERVED, when the reserved bits are not set to '0';
- * - LZ4_ERR_FRAME_INVALID_BLK_MAXSIZE, when the encoded maxsize is not valid. */
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
 static lz4_error_code lz4_head_decode_bd(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
@@ -350,31 +430,41 @@ static lz4_error_code lz4_head_decode_bd(
     assert(in_ptr != NULL && *in_ptr != NULL && in_end != NULL);
     assert(params != NULL);
 
-    const uint8_t *in = *in_ptr;
+    if (*in_ptr + LZ4_BD_LEN > in_end) return LZ4_ERR_INVALID_SRC_BUF;
 
-    if (in + LZ4_BD_LEN > in_end) return LZ4_ERR_INVALID_SRC_BUF;
-
-    uint8_t bd = *in;
-    if ((bd & LZ4_BD_RESERVED_MASK) != LZ4_RESERVED)
+    if ((**in_ptr & LZ4_BD_RESERVED_MASK) != LZ4_RESERVED)
         return LZ4_ERR_FRAME_INVALID_RESERVED;
 
-    params->block_maxsize = lz4_head_blk_maxsize(bd);
-    if (params->block_maxsize == LZ4_BLK_MAXSIZE_NA)
-        return LZ4_ERR_FRAME_INVALID_BLK_MAXSIZE;
+    uint32_t block_maxsize;
+    lz4_error_code status = lz4_head_blk_maxsize(**in_ptr, &block_maxsize);
+    if (status != LZ4_OK) return status;
 
-    *in_ptr = in + LZ4_BD_LEN;
+    params->block_maxsize = block_maxsize;
+
+    *in_ptr += LZ4_BD_LEN;
     return LZ4_OK;
 }
 
-/* Decode LZ4 Frame Descriptor Content Size
+/**
+ * lz4_head_decode_content_size() - Decode LZ4 Frame Descriptor's Content Size.
  *
- * Content Size represents original, uncompressed size and is little-endian encoded.
+ * Content Size encodes the original, uncompressed data size, in bytes.
  *
- * In case of success, LZ4_OK status is returned and `in_ptr` is advanced to
- * the end of Content Size block.
+ * When 'has_content_size' flag is set, starting from 'in_ptr', this function
+ * reads the next 8 bytes within 'in_end' boundary and decodes content size,
+ * writing 'params'. 
  *
- * In case of failure, this function returns little-endian decoding error
- * codes. */
+ * When 'has_content_size' flag is not set, this function does nothing.
+ *
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' by 8 bytes on success and leaves it
+ *   unchanged on failure.
+ *
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
 static lz4_error_code lz4_head_decode_content_size(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
@@ -387,14 +477,21 @@ static lz4_error_code lz4_head_decode_content_size(
 
     const uint8_t *in = *in_ptr;
 
-    lz4_error_code status = read_u64_le(&in, in_end, &params->content_size);
+    uint64_t content_size;
+    lz4_error_code status = read_u64_le(&in, in_end, &content_size);
     if (status != LZ4_OK) return status;
+
+    params->content_size = content_size;
 
     *in_ptr = in;
     return LZ4_OK;
 }
 
-/* FIXME xxh32 has to be implemented. */
+/**
+ * lz4_head_decode_header_checksum() - XXX
+ * 
+ * TODO implement xxHash-32
+ */
 static lz4_error_code lz4_head_decode_header_checksum(
     const uint8_t **in_ptr,
     const uint8_t *in_end
@@ -410,22 +507,40 @@ static lz4_error_code lz4_head_decode_header_checksum(
     return LZ4_OK;
 }
 
-/* Decode LZ4 Frame Descriptor.
+/** 
+ * lz4_head_decode_frame_descr() - Decode LZ4 Frame Descriptor.
  *
- * LZ4 Frame Descriptor includes:
- * - Flag [FLG] (1B), decoded into `lz4_fd_params` structure;
- * - Block Descriptor [BD] (1B), decoded into `lz4_fd_params` structure;
- * - Content Size (0-8B), optional, little-endian encoded; 
- * - Dictionary ID (0-4B), optional, little-endian encoded;
- * - Header Checksum (1B), checksum of the combined descriptor fields.
+ * LZ4 Frame Descriptor (FD) includes information about the compressed data,
+ * and its full structure is:
  *
- * Optional fields are present when their respective flag is set.
+ *  -----------------------
+ * | 1B | Flag [FLG]       | -> decoded into multiple flags
+ *  ---- ------------------
+ * | 1B | Block Descriptor | -> decoded into max block size
+ *  ---- ------------------
+ * |    |                  |
+ * |(8B)| Content Size     | -> optional, little-endian, has_content_size flag
+ * |    |                  |
+ *  ---- ------------------
+ * |    |                  |
+ * |(4B)| Dictionary ID    | -> optional, little-endian, has_dictionary_id flag
+ * |    |                  |
+ *  ---- ------------------
+ * | 1B | Header Checksum  | -> checksum of previous fields
+ *  -----------------------
  *
- * In case of success, LZ4_OK status is returned and `in_ptr` is advanced to
- * the end of the Frame Descriptor block.
+ * Context:
+ * * This function expects valid pointers.
+ * * Optional fields are present when their respective flag are set in FLG.
+ * * This function advances 'in_ptr' to the end of FD on success (3-15 bytes)
+ *   and leaves it unchanged on failure.
+ * * By effect of sub-calls, this function updates 'params' flags on success
+ *   and leaves it unchanged on failure.
  *
- * In case of failure, a specific, LZ4 scoped error code is returned, and
- * `in_ptr` is left untouched. */
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
 static lz4_error_code lz4_head_decode_frame_descr(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
@@ -434,41 +549,52 @@ static lz4_error_code lz4_head_decode_frame_descr(
     assert(in_ptr != NULL && *in_ptr != NULL && in_end != NULL);
     assert(params != NULL);
 
-    lz4_error_code status = LZ4_ERR_GENERIC;
+    lz4_error_code status;
     const uint8_t *in = *in_ptr;
 
     status = lz4_head_decode_flg(&in, in_end, params);
-    if (status != LZ4_OK) goto cleanup;
+    if (status != LZ4_OK) return status;
 
     status = lz4_head_decode_bd(&in, in_end, params);
-    if (status != LZ4_OK) goto cleanup;
+    if (status != LZ4_OK) return status;
 
     status = lz4_head_decode_content_size(&in, in_end, params);
-    if (status != LZ4_OK) goto cleanup;
+    if (status != LZ4_OK) return status;
 
     // TODO decode dictionary id
     
     status = lz4_head_decode_header_checksum(&in, in_end);
-    if (status != LZ4_OK) goto cleanup;
+    if (status != LZ4_OK) return status;
     
     *in_ptr = in;
     return LZ4_OK;
-
-cleanup:
-    return status;
 }
 
-/* Decode LZ4 Frame Header
+/**
+ * lz4_decode_header() - Decode LZ4 Frame Header
  *
- * LZ4 Frame Header includes:
- * - Magic Number (4B), checked to be valid;
- * - Frame Descriptor (3-15B), decoded into `lz4_fd_params` structure.
+ * The combined Magic Number and Frame Descriptor fields can be called LZ4
+ * Frame Header. 
  *
- * In case of success, LZ4_OK status is returned and `in_ptr` is advanced to
- * the end of the header.
+ *  --------------------------
+ * |  4B   | Magic Number     |
+ *  ------- ------------------
+ * | 3-15B | Frame Descriptor |
+ *  --------------------------
  *
- * In case of failure, a specific, LZ4 scoped error code is returned, and
- * `in_ptr` is left untouched. */
+ * This function validates LZ4 magic number and decodes Frame Descriptor into
+ * 'params' structure.
+ *
+ * Context:
+ * * This function advances 'in_ptr' to the end of Frame Header on success
+ *   (7-19 bytes) and leaves it unchanged on failure.
+ * * By effect of sub-calls, this function updates 'params' flags on success
+ *   and leaves it unchanged on failure.
+ *
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
 lz4_error_code lz4_decode_header(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
@@ -476,36 +602,47 @@ lz4_error_code lz4_decode_header(
 ) {
     if (!in_ptr || !*in_ptr || !in_end || !params) return LZ4_ERR_INVALID_ARG;
 
-    lz4_error_code status = LZ4_ERR_GENERIC;
+    lz4_error_code status;
     const uint8_t *in = *in_ptr;
 
     status = lz4_head_check_magic(&in, in_end);
-    if (status != LZ4_OK) goto cleanup;
+    if (status != LZ4_OK) return status;
 
     status = lz4_head_decode_frame_descr(&in, in_end, params);
-    if (status != LZ4_OK) goto cleanup;
+    if (status != LZ4_OK) return status;
 
     *in_ptr = in;
     return LZ4_OK;
-
-cleanup:
-    return status;
 }
 
-/* Decode Data Block's Block Size.
+/**
+ * lz4_data_decode_blk_size() - Decode Data Block's Block Size.
  *
- * Block Size is a 4 byte, little-endian encoded block that provides two
- * important information about the following data:
- * - the highest bit set to '1' indicates that the block is uncompressed, '0'
- *   instead means that it is LZ4-compressed;
- * - the remaining 31 bits encode the size in bytes of the following data
- *   block, checksum excluded if configured.
+ * Block Size is a 4 byte, little-endian encoded data block that carries two
+ * pieces of information. The highest bit set to '1' means that the block is
+ * uncompressed, while a '0' means that it is LZ4-compressed. The remaning 31
+ * bits encode the size in bytes of the data block that follows, checksum
+ * excluded.
  *
- * In case of success, LZ4_OK status is returned, `in_ptr` is advanced to the
- * end of Block Size block and `lz4_blk_params` values will contain the configured TODO
+ * Example: 
+ * * The sequence '40 00 00 80' is decoded into the value '0x80000040' and
+ *   indicates an uncompressed block of 64 bytes.
+ * * The sequence '40 00 00 00' is decoded into the value '0x00000040' and
+ *   indicates a compressed block of 64 bytes.
+ * * The sequence '00 00 00 80' is an uncompressed block of size '0'.
+ * * The sequence '00 00 00 00' is End Mark.
  *
- * In case of failure, this function will return:
- * */
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' by 4 bytes on success and leaves it
+ *   unchanged on failure.
+ * * This function updates 'params' on success and leaves it unchanged on
+ *   failure.
+ *
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
 static lz4_error_code lz4_data_decode_blk_size(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
@@ -525,8 +662,9 @@ static lz4_error_code lz4_data_decode_blk_size(
     bool is_compressed = (block_header & LZ4_DATA_BLK_COMP_MASK) == 0;
     uint32_t block_size = block_header & LZ4_DATA_BLK_SIZE_MASK;
 
-    if (is_compressed && block_size > block_maxsize)
+    if (is_compressed && block_size > block_maxsize) {
         return LZ4_ERR_DATA_EXCEEDED_BLK_MAXSIZE;
+    }
 
     if (in + block_size > in_end) return LZ4_ERR_INVALID_SRC_BUF;
 
@@ -537,7 +675,117 @@ static lz4_error_code lz4_data_decode_blk_size(
     return LZ4_OK;
 }
 
-static lz4_error_code lz4_data_copy_uncompressed(
+/**
+ * lz4_data_read_token() - Decode LZ4 Block Token.
+ *
+ * LZ4 Block Token is a byte separated into two 4-bits fields:
+ *
+ *        ----------------
+ * Token | 1B | HHHH LLLL |
+ *        ----------------
+ *
+ * Th high-bits (H) represent literal length, while the lower-bits (L)
+ * represent the match length.
+ *
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' by one byte on success and leaves it
+ *   unchanged on failure.
+ * * This function sets 'literal_len' to the value stored in token's high-bits
+ *   on success and leaves the pointer unchanged on failure.
+ * * This function sets 'match_len' to the value stored in token's lower-bits
+ *   plus the minimum mandatory match (equal to 4 bytes) on success and leaves
+ *   the pointer unchanged on failure.
+ *
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
+static lz4_error_code lz4_data_read_token(
+    const uint8_t **in_ptr,
+    const uint8_t *in_end,
+    uint32_t *literal_len,
+    uint32_t *match_len
+) {
+    assert(in_ptr != NULL && *in_ptr != NULL && in_end != NULL);
+
+    if (*in_ptr + LZ4_DATA_TKN_LEN > in_end) return LZ4_ERR_INVALID_SRC_BUF;
+
+    *literal_len = **in_ptr >> LZ4_DATA_TKN_LIT;
+    *match_len = (**in_ptr & LZ4_DATA_TKN_MATCH_MASK) + LZ4_DATA_TKN_MINMATCH;
+
+    *in_ptr += LZ4_DATA_TKN_LEN;
+    return LZ4_OK;
+}
+
+/**
+ * lz4_data_decode_literal_ext() - Decode Block Literal Length Extension.
+ *
+ * Literal length's high-bits' value of '0xF' is special, because it means that
+ * more bytes are required to indicate the full length of the literal. Each
+ * additional byte represents a value from '0x0' to '0xFF', which will be added
+ * to the previous value to produce the total length. We'll keep adding to
+ * 'literal_len' until a non-'0xFF' byte is found.
+ */
+static lz4_error_code lz4_data_decode_literal_ext(
+    const uint8_t **in_ptr,
+    const uint8_t *in_end,
+    uint32_t *literal_len
+) {
+    assert(in_ptr != NULL && *in_ptr != NULL && in_end != NULL);
+
+    if (*literal_len != 0xF) return LZ4_OK;
+
+    const uint8_t *in = *in_ptr;
+
+    while (in < in_end) {
+        uint8_t ext = *(in++);
+        *literal_len += ext;
+
+        if (ext != 0xFF) {
+            *in_ptr = in;
+            return LZ4_OK;
+        }
+    }
+
+    return LZ4_ERR_INVALID_SRC_BUF;
+}
+
+/**
+ * lz4_data_decompress_block() - 
+ *
+ * An LZ4 compressed block is composed of sequences.
+ *
+ * A sequence is a suite of literals, followed by a match copy operation.
+ *
+ * Each sequence starts with a token of one byte length separated into two 4-bits
+ * fields, eg. 'HHHH LLLL' 
+ *
+ * The high-bits (H) of the tokens represent literal length. The lower-bits (L)
+ * represent the match length.
+ *
+ *  ------------------------
+ * | 1B | Token (HHHH LLLL) | -> (H) literal length, (L) match length
+ *  ---- -------------------
+ * |    |                   |
+ * | // | Literal Len Ext   | -> when 'H=0xF', accumulate length extension
+ * |    |                   |    while byte value is '0xFF'
+ *  ---- -------------------
+ * |    |                   |
+ * | // | Literals          | -> length of this is 'H+LenExt'
+ * |    |                   |
+ *  ---- -------------------
+ * |    |                   |
+ * | 2B | Offset            | -> max 0xFFFF, 0x0 is invalid
+ * |    |                   |    this means: go back OFFSET positions
+ *  ---- -------------------
+ * |    |                   |
+ * | // | Match Len Ext     | -> when 'L=0xF', accumulate length extension
+ * |    |                   |    total match len is '4+L+LenExt'
+ *  ------------------------
+ *
+ */
+static lz4_error_code lz4_data_decompress_block(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
     uint8_t **out_ptr,
@@ -547,67 +795,124 @@ static lz4_error_code lz4_data_copy_uncompressed(
     assert(in_ptr != NULL && *in_ptr != NULL && in_end != NULL);
     assert(out_ptr != NULL && *out_ptr != NULL && out_end != NULL);
 
-    if (*in_ptr + block_size > in_end) return LZ4_ERR_INVALID_SRC_BUF;
-    if (*out_ptr + block_size > out_end) return LZ4_ERR_INVALID_DST_BUF;
-    
-    memcpy(*out_ptr, *in_ptr, block_size);
+    const uint8_t *in = *in_ptr;
+    uint8_t *out = *out_ptr;
 
+    uint32_t literal_len;
+    uint32_t match_len;
+
+    lz4_error_code status = lz4_data_read_token(&in, in_end, &literal_len, &match_len);
+    if (status != LZ4_OK) return status;
+
+    status = lz4_data_decode_literal_ext(&in, in_end, &literal_len);
+    if (status != LZ4_OK) return status;
+
+    status = copy_literal(&in, in_end, &out, out_end, literal_len);
+    if (status != LZ4_OK) return status;
+
+
+    // read token -> literal length, match length
+    // read literal len extension -> literal length
+    // copy literals
+    // read offset
+    // read match len extension -> match length
+
+    // XXX temp
     *in_ptr += block_size;
-    *out_ptr += block_size;
     return LZ4_OK;
 }
 
-/**/
-static lz4_error_code lz4_decode_blocks(
+/**
+ * lz4_decompress_blocks() - Decompress LZ4 Data Blocks.
+ *
+ * LZ4 Data Blocks are chunks of either uncompressed or compressed data that
+ * also include some metadata, like block size and checksum. The structure is
+ * the following:
+ *
+ *  -----------------------
+ * |  4B  | Block Size     |
+ *  ---- ------------------
+ * |  //  | Data           |
+ *  ---- ------------------
+ * |(0-4B)| Block Checksum |
+ *  ---- ------------------
+ *
+ * The special Block Size value of '0x00000000' means End Mark and represents
+ * the end of the LZ4 frame.
+ *
+ * This function goes through the LZ4 input data identifying Data Blocks until
+ * End Mark is found.
+ *
+ * Context:
+ * * This function expects valid pointers.
+ * * This function advances 'in_ptr' to the end of the block.
+ * * FIXME This function advances 'out_ptr' to the end of the block.
+ * * By effect of sub-calls, this function updates 'params' flags on success
+ *   and leaves it unchanged on failure.
+ *
+ * Return:
+ * 'LZ4_OK' on successful decode, or an error code from 'lz4_error_code' on
+ * failure. See 'lz4_error_code' documentation for complete error descriptions.
+ */
+static lz4_error_code lz4_data_decode_blocks(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
     uint8_t **out_ptr,
     const uint8_t *out_end,
-    lz4_fd_params *frm_params
+    lz4_fd_params *fd_params
 ) {
     assert(in_ptr != NULL && *in_ptr != NULL && in_end != NULL);
-    assert(out_ptr != NULL && *out_ptr != NULL && out_end != NULL);
-    assert(frm_params != NULL);
 
-    lz4_error_code status = LZ4_ERR_GENERIC;
-
+    lz4_error_code status;
     const uint8_t *in = *in_ptr;
     uint8_t *out = *out_ptr;
-    while (in < in_end) {
+    while (*in_ptr < in_end) {
         lz4_blk_params blk_params = { 0 };
 
-        status = lz4_data_decode_blk_size(&in, in_end, frm_params->block_maxsize, &blk_params);
-        if (status == LZ4_END) break;
-        if (status != LZ4_OK) goto cleanup;
+        status = lz4_data_decode_blk_size(
+            &in, in_end, fd_params->block_maxsize, &blk_params
+        );
 
-        if (blk_params.is_compressed)
-            printf("LZ4-compressed, size: %d\n", blk_params.block_size);
-        else
-            status = lz4_data_copy_uncompressed(&in, in_end, &out, out_end, blk_params.block_size);
+        if (status == LZ4_END) {
+            // end mark will be processed while decoding frame footer
+            *in_ptr = in - LZ4_DATA_BLK_SIZE_LEN;
+            *out_ptr = out;
+            return LZ4_OK;
+        }
 
-        // TODO block checksum
+        if (status != LZ4_OK) return status;
+
+        status = blk_params.is_compressed
+            ? lz4_data_decompress_block(
+                &in, in_end, &out, out_end, blk_params.block_size
+            )
+            : copy_literal(&in, in_end, &out, out_end, blk_params.block_size);
+        if (status != LZ4_OK) return status;
     }
 
-    *in_ptr = in;
-    return LZ4_OK;
-
-cleanup:
-    return status;
+    return LZ4_ERR_DATA_MISSING_END_MARK;
 }
 
-/* LZ4 Decompressor.
+/** 
+ * lz4_decompress() - LZ4 Decompressor.
  *
- * This decompressor implements LZ4 Block specification, so the input byte
- * stream must include compressed data and frame footer.
+ * This function decompresses LZ4-compressed data, implementing LZ4 Frame and
+ * Block specifications.
  *
- * The Frame Header has been already parsed into `lz4_fd_params`.
+ * Context:
+ * * This function expects the Frame Descriptor to be parsed into
+ *   'lz4_fd_params', so 'in_ptr' should point to the start of the first Data
+ *   Block.
+ * * This function advances 'in_ptr' to the end of the compressed data on
+ *   success and leaves it unchanged on failure.
+ * * This function advances 'out_ptr' to the end of the output buffer on
+ *   success and leaves it unchanged on failure.
  *
- * In case of successful decompression, the function returns LZ4_OK status and
- * both `in_ptr` and `out_ptr` are advanced to the end of the input stream and
- * output buffer respectively.
- *
- * In case of failure, a specific, LZ4 scoped error code is returned, and both
- * `in_ptr` and `out_ptr` are left untouched. */
+ * Return:
+ * 'LZ4_OK' on successful decompression, or an error code from 'lz4_error_code'
+ * on failure. See 'lz4_error_code' documentation for complete error
+ * descriptions.
+ */
 lz4_error_code lz4_decompress(
     const uint8_t **in_ptr,
     const uint8_t *in_end,
@@ -621,17 +926,14 @@ lz4_error_code lz4_decompress(
     const uint8_t *in = *in_ptr;
     uint8_t *out = *out_ptr;
 
-    lz4_error_code status = lz4_decode_blocks(&in, in_end, &out, out_end, params);
-    if (status != LZ4_OK) goto cleanup;
+    lz4_error_code status = lz4_data_decode_blocks(&in, in_end, &out, out_end, params);
+    if (status != LZ4_OK) return status;
 
     // TODO lz4_decode_footer
 
     *in_ptr = in;
     *out_ptr = out;
     return LZ4_OK;
-
-cleanup:
-    return status;
 }
 
 // ====== test ======
@@ -644,8 +946,10 @@ int main(void) {
         0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // (Content Size)
         0xFF,                                           // Header Checksum (FIXME DUMMY)
         // block start
-        0x04, 0x00, 0x00, 0x80, // block size
-        0xF0, 0xF1, 0xF2, 0xF3, // data
+        0x04, 0x00, 0x00, 0x00, // block size
+        // data -> FIXME update literal
+        0xF0, 0x01, // token, literal ext
+        // TODO write literal   // LITERAL
                                 // no checksum
         // block end
         0x00, 0x00, 0x00, 0x00  // end mark
@@ -655,14 +959,13 @@ int main(void) {
     const uint8_t *input_ptr = input;
     const uint8_t *input_end = input + sizeof(input);
 
-    lz4_error_code status = LZ4_ERR_GENERIC;
+    lz4_error_code status;
     lz4_fd_params params = { 0 };
 
     status = lz4_decode_header(&input_ptr, input_end, &params);
     if (status != LZ4_OK) goto cleanup;
 
-
-    size_t out_size = params.content_size * sizeof(uint8_t);
+    size_t out_size = params.content_size;
     out_buffer = malloc(out_size);
 
     uint8_t *out_ptr = out_buffer;
