@@ -4,15 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ASSERT(cond) \
-    do { \
-        if (!(cond)) { \
-            fprintf(stderr, "Assertion '%s' failed at line %d\n", #cond, __LINE__); \
-            tests_failed++; \
-            return; \
-        } \
-    } while (0);
-
 #define RUN_TEST(fn) \
     do { \
         int failed = tests_failed; \
@@ -25,11 +16,82 @@
         } \
     } while (0);
 
+#define ASSERT_INT_EQ(left, right) \
+    do { \
+        long long _left = (long long)(left); \
+        long long _right = (long long)(right); \
+        if (_left != _right) { \
+            fprintf(stderr, "Assertion '%s == %s' failed at line %d\n", #left, #right, __LINE__); \
+            fprintf(stderr, "  Left: %lld\n", _left); \
+            fprintf(stderr, " Right: %lld\n", _right); \
+            tests_failed++; \
+            return; \
+        } \
+    } while (0);
+
+#define ASSERT_MEM_EQ(actual, expected, len) \
+    do { \
+        if (memcmp((actual), (expected), (len)) != 0) { \
+            fprintf(stderr, "Assertion 'memcmp(%s, %s, %s) == 0' failed at line %d\n", \
+                #actual, #expected, #len, __LINE__); \
+            print_mem_diff((actual), (expected), (len)); \
+            tests_failed++; \
+            return; \
+        } \
+    } while (0);
+
+#define ASSERT_NOT_NULL(ptr) \
+    do { \
+        if ((ptr) == NULL) { \
+            fprintf(stderr, "Assertion '%s != NULL' failed at line %d\n", #ptr, __LINE__); \
+            tests_failed++; \
+            return; \
+        } \
+    } while (0);
+
 static int tests_run = 0;
 static int tests_failed = 0;
 
-void test_single_uncompressed_block(void) {
+static void print_mem_diff(
+    const uint8_t *actual,
+    const uint8_t *expected,
+    size_t len
+) {
+    fprintf(stderr, " Index | Actual | Expected\n");
+    fprintf(stderr, "------- -------- ---------\n");
+    for (size_t j = 0; j < len; j++)
+        if (actual[j] != expected[j])
+            fprintf(stderr, "   %-2zu  |  0x%02X  |   0x%02X\n", j, actual[j], expected[j]);
+}
+
+static void check_decompression(
+    const uint8_t *input,
+    size_t input_size,
+    const uint8_t *expected,
+    size_t expected_size
+) {
     lz4_params_t params = { 0 };
+    const uint8_t *in_ptr = input;
+    const uint8_t *in_end = in_ptr + input_size;
+
+    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
+    ASSERT_INT_EQ(status, LZ4_OK);
+    ASSERT_INT_EQ(params.content_size, expected_size);
+
+    uint8_t *out_start = malloc(params.content_size);
+    ASSERT_NOT_NULL(out_start);
+
+    uint8_t *out_ptr = out_start;
+    const uint8_t *out_end = out_start + params.content_size;
+
+    status = lz4_decompress(&in_ptr, in_end, &out_ptr, out_end, &params);
+    ASSERT_INT_EQ(status, LZ4_OK);
+    ASSERT_MEM_EQ(out_start, expected, params.content_size);
+
+    free(out_start);
+}
+
+static void test_single_uncompressed_block(void) {
     uint8_t input[] = {
         0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
         0x68, 0x40,             // * [Frame Descriptor] FLG, BD
@@ -42,30 +104,15 @@ void test_single_uncompressed_block(void) {
         0x00, 0x00, 0x00, 0x00, // * [End Mark]
     };
 
-    const uint8_t *in_ptr = input;
-    const uint8_t *in_end = input + sizeof(input);
-
-    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
-    ASSERT(status == LZ4_OK);
-
-    uint8_t *out_start = malloc(params.content_size);
-    uint8_t *out_ptr = out_start;
-    const uint8_t *out_end = out_ptr + params.content_size;
-
-    status = lz4_decompress(&in_ptr, in_end, &out_ptr, out_end, &params);
-    ASSERT(status == LZ4_OK);
-
     uint8_t expected[] = {
         0x01, 0x02, 0x03, 0x04,
         0x05, 0x06, 0x07, 0x08,
     };
-    ASSERT(memcmp(out_start, expected, params.content_size) == 0);
 
-    free(out_start);
+    check_decompression(input, sizeof(input), expected, sizeof(expected));
 }
 
-void test_single_compressed_block(void) {
-    lz4_params_t params = { 0 };
+static void test_single_compressed_block(void) {
     uint8_t input[] = {
         0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
         0x68, 0x40,             // * [Frame Descriptor] FLG, BD
@@ -80,33 +127,17 @@ void test_single_compressed_block(void) {
         0x00, 0x00, 0x00, 0x00, // * [End Mark]
     };
 
-    const uint8_t *in_ptr = input;
-    const uint8_t *in_end = in_ptr + sizeof(input);
-
-    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
-    ASSERT(status == LZ4_OK);
-
-
-    uint8_t *out_start = malloc(params.content_size);
-    uint8_t *out_ptr = out_start;
-    const uint8_t *out_end = out_start + params.content_size;
-
-    status = lz4_decompress(&in_ptr, in_end, &out_ptr, out_end, &params);
-    ASSERT(status == LZ4_OK);
-
     uint8_t expected[] = {
         0x01, 0x02, 0x03, 0x04,
         0x05, 0x06, 0x07, 0x08,
         0x03, 0x04, 0x05, 0x06,
         0x07,
     };
-    ASSERT(memcmp(out_start, expected, params.content_size) == 0);
 
-    free(out_start);
+    check_decompression(input, sizeof(input), expected, sizeof(expected));
 }
 
-void test_final_sequence(void) {
-    lz4_params_t params = { 0 };
+static void test_final_sequence(void) {
     uint8_t input[] = {
         0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
         0x68, 0x40,             // * [Frame Descriptor] FLG, BD
@@ -126,19 +157,6 @@ void test_final_sequence(void) {
         0x00, 0x00, 0x00, 0x00, // * [End Mark]
     };
 
-    const uint8_t *in_ptr = input;
-    const uint8_t *in_end = in_ptr + sizeof(input);
-
-    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
-    ASSERT(status == LZ4_OK);
-
-    uint8_t *out_start = malloc(params.content_size);
-    uint8_t *out_ptr = out_start;
-    const uint8_t *out_end = out_start + params.content_size;
-
-    status = lz4_decompress(&in_ptr, in_end, &out_ptr, out_end, &params);
-    ASSERT(status == LZ4_OK);
-
     uint8_t expected[] = {
         0x01, 0x02, 0x03, 0x04,
         0x05, 0x06, 0x07, 0x08,
@@ -147,13 +165,11 @@ void test_final_sequence(void) {
         0x13, 0x14, 0x15, 0x16,
         0x17, 0x18, 0x19, 0x1A,
     };
-    ASSERT(memcmp(out_start, expected, params.content_size) == 0);
 
-    free(out_start);
+    check_decompression(input, sizeof(input), expected, sizeof(expected));
 }
 
-void test_overlapping_match(void) {
-    lz4_params_t params = { 0 };
+static void test_overlapping_match(void) {
     uint8_t input[] = {
         0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
         0x68, 0x40,             // * [Frame Descriptor] FLG, BD
@@ -168,19 +184,6 @@ void test_overlapping_match(void) {
         0x00, 0x00, 0x00, 0x00, // * [End Mark]
     };
 
-    const uint8_t *in_ptr = input;
-    const uint8_t *in_end = in_ptr + sizeof(input);
-
-    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
-    ASSERT(status == LZ4_OK);
-
-    uint8_t *out_start = malloc(params.content_size);
-    uint8_t *out_ptr = out_start;
-    const uint8_t *out_end = out_start + params.content_size;
-
-    status = lz4_decompress(&in_ptr, in_end, &out_ptr, out_end, &params);
-    ASSERT(status == LZ4_OK);
-
     uint8_t expected[] = {
         0x41, 0x41, 0x41, 0x41,
         0x41, 0x41, 0x41, 0x41,
@@ -189,13 +192,11 @@ void test_overlapping_match(void) {
         0x41, 0x41, 0x41, 0x41,
         0x41, 0x41, 0x41, 0x41,
     };
-    ASSERT(memcmp(out_start, expected, params.content_size) == 0);
 
-    free(out_start);
+    check_decompression(input, sizeof(input), expected, sizeof(expected));
 }
 
-void test_multiple_blocks(void) {
-    lz4_params_t params = { 0 };
+static void test_multiple_blocks(void) {
     uint8_t input[] = {
         0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
         0x68, 0x40,             // * [Frame Descriptor] FLG, BD
@@ -214,19 +215,6 @@ void test_multiple_blocks(void) {
         0x00, 0x00, 0x00, 0x00, // * [End Mark]
     };
 
-    const uint8_t *in_ptr = input;
-    const uint8_t *in_end = in_ptr + sizeof(input);
-
-    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
-    ASSERT(status == LZ4_OK);
-
-    uint8_t *out_start = malloc(params.content_size);
-    uint8_t *out_ptr = out_start;
-    const uint8_t *out_end = out_start + params.content_size;
-
-    status = lz4_decompress(&in_ptr, in_end, &out_ptr, out_end, &params);
-    ASSERT(status == LZ4_OK);
-
     uint8_t expected[] = {
         0x01, 0x02, 0x03, 0x04,
         0x01, 0x02, 0x03, 0x04,
@@ -235,13 +223,10 @@ void test_multiple_blocks(void) {
         0x15,
     };
 
-    ASSERT(memcmp(out_start, expected, params.content_size) == 0);
-
-    free(out_start);
+    check_decompression(input, sizeof(input), expected, sizeof(expected));
 }
 
-void test_literal_length_extension(void) {
-    lz4_params_t params = { 0 };
+static void test_literal_length_extension(void) {
     uint8_t input[] = {
         0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
         0x68, 0x40,             // * [Frame Descriptor] FLG, BD
@@ -260,19 +245,6 @@ void test_literal_length_extension(void) {
         0x00, 0x00, 0x00, 0x00, // * [End Mark]
     };
 
-    const uint8_t *in_ptr = input;
-    const uint8_t *in_end = in_ptr + sizeof(input);
-
-    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
-    ASSERT(status == LZ4_OK);
-
-    uint8_t *out_start = malloc(params.content_size);
-    uint8_t *out_ptr = out_start;
-    const uint8_t *out_end = out_ptr + params.content_size;
-
-    status = lz4_decompress(&in_ptr, in_end, &out_ptr, out_end, &params);
-    ASSERT(status == LZ4_OK);
-
     uint8_t expected[] = {
         0x01, 0x02, 0x03, 0x04,
         0x05, 0x06, 0x07, 0x08,
@@ -282,9 +254,7 @@ void test_literal_length_extension(void) {
         0x02, 0x03, 0x04, 0x05,
     };
 
-    ASSERT(memcmp(out_start, expected, params.content_size) == 0);
-
-    free(out_start);
+    check_decompression(input, sizeof(input), expected, sizeof(expected));
 }
 
 int main(void) {
