@@ -888,10 +888,8 @@ static enum lz4_status lz4_data_decode_sequence(
     if (status != _LZ4_OK) return status;
 
     const uint8_t *match_src = out - match_offset;
-    if (match_offset == 0 || match_src < out_start) {
-        printf("[DEBUG] match_offset: %d - %p %p\n", match_offset, match_src, out_start);
+    if (match_offset == 0 || match_src < out_start)
         return _LZ4_ERR_DATA_INVALID_MATCH_OFFSET;
-    }
 
     status = lz4_data_decode_ext(&in, in_end, &match_len);
     if (status != _LZ4_OK) return status;
@@ -899,9 +897,8 @@ static enum lz4_status lz4_data_decode_sequence(
     match_len += LZ4_DATA_TKN_MINMATCH;
     if (out + match_len > out_end) return _LZ4_ERR_INVALID_DST_BUF;
 
-    // use memmove because 'out' and 'match_src' may overlap
-    memmove(out, match_src, match_len);
-    out += match_len;
+    for (int j = 0; j < match_len; j++)
+        *(out++) = *(match_src++);
 
     *out_ptr = out;
     *in_ptr = in;
