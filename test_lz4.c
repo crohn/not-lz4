@@ -257,6 +257,48 @@ static void test_literal_length_extension(void) {
     check_decompression(input, sizeof(input), expected, sizeof(expected));
 }
 
+static void test_bad_magic_number(void) {
+    lz4_params_t params = { 0 };
+    uint8_t input[] = {
+        0x00, 0x00, 0x00, 0x00, // * [Magic Number] *INVALID*
+        0x68, 0x40,             // * [Frame Descriptor] FLG, BD
+    };
+
+    const uint8_t *in_ptr = input;
+    const uint8_t *in_end = in_ptr + sizeof(input);
+
+    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
+    ASSERT_INT_EQ(status, LZ4_ERR_FRAME_INVALID_MAGIC);
+}
+
+static void test_unsupported_version(void) {
+    lz4_params_t params = { 0 };
+    uint8_t input[] = {
+        0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
+        0x88, 0x40,             // * [Frame Descriptor] FLG *INVALID VERSION*, BD
+    };
+
+    const uint8_t *in_ptr = input;
+    const uint8_t *in_end = in_ptr + sizeof(input);
+
+    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
+    ASSERT_INT_EQ(status, LZ4_ERR_FRAME_UNSUPPORTED_VERSION);
+}
+
+static void test_invalid_reserved_bits(void) {
+    lz4_params_t params = { 0 };
+    uint8_t input[] = {
+        0x04, 0x22, 0x4D, 0x18, // * [Magic Number]
+        0x6A, 0x40,             // * [Frame Descriptor] FLG *INVALID RESERVED*, BD
+    };
+
+    const uint8_t *in_ptr = input;
+    const uint8_t *in_end = in_ptr + sizeof(input);
+
+    lz4_status_t status = lz4_decode_header(&in_ptr, in_end, &params);
+    ASSERT_INT_EQ(status, LZ4_ERR_FRAME_INVALID_RESERVED);
+}
+
 int main(void) {
     printf("Starting tests...\n\n");
 
@@ -266,6 +308,10 @@ int main(void) {
     RUN_TEST(test_overlapping_match);
     RUN_TEST(test_multiple_blocks);
     RUN_TEST(test_literal_length_extension);
+
+    RUN_TEST(test_bad_magic_number);
+    RUN_TEST(test_unsupported_version);
+    RUN_TEST(test_invalid_reserved_bits);
 
     printf("\n\n--- Summary ---\n");
     printf("Tests Run: %d\n", tests_run);
